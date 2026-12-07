@@ -1,0 +1,80 @@
+diff --git a/mlir-tensorrt/compiler/lib/Dialect/StablehloExt/Utils/GatherScatterUtils.cpp b/mlir-tensorrt/compiler/lib/Dialect/StablehloExt/Utils/GatherScatterUtils.cpp
+index 6e0f14009ce2e858e1c8073c9d7597e527a17e21..479e97415eb7e8a6c4e094d6d2ac3fd83b32695a 100644
+--- a/mlir-tensorrt/compiler/lib/Dialect/StablehloExt/Utils/GatherScatterUtils.cpp
++++ b/mlir-tensorrt/compiler/lib/Dialect/StablehloExt/Utils/GatherScatterUtils.cpp
+@@ -47,13 +47,27 @@ static bool isSingleDimSimpleGatherWithImplicitIndexDimImpl(OpType op) {
+       dims.getStartIndexMap() != dims.getCollapsedSliceDims())
+     return false;
+ 
+-  // (C2) The offset dims of the result are the trailing dimensions after the
+-  // start index result dimensions.
+-  if (!isSeq(dims.getOffsetDims(), startIndicesType.getRank(),
+-             resultType.getRank() - startIndicesType.getRank()))
+-    return false;
++  // TensorRT inserts the index dimensions at the gather axis. The slice
++  // dimensions occupy the remaining positions in the result.
++  /* 3d matrix + 2d indices, output has four dimensions. offset_dims has two values.
++  /* 2d matrix + 2d indices, output has three dimentios. offset_dims has one values
++  /* 1d matrix + 2d indices, output has two diumentions. offset_dime has nothing.
++  */ 
++  int64_t gather_dimention = dims.getStartIndexMap().front();
++  int64_t indicesRank      = startIndicesType.getRank();
++  SmallVector<int64_t> expectedOffsetDims{};
++  //output matrix: [R, K]
++  for (int64_t dim = 0; dim < resultType.getRank(); ++dim) // [0, 1, 2, 3]
++  {
++    if (dim < gather_dimention || dim >= gather_dimention + indicesRank)
++    {
++      expectedOffsetDims.push_back(dim);
++    }
++     
++  }
+ 
+-  return true;
++  //return
++  return llvm::equal(dims.getOffsetDims(), expectedOffsetDims);
+ }
+ 
+ std::optional<int64_t>
+diff --git a/mlir-tensorrt/compiler/lib/Passes/0_Frontend/StablehloToTensorRT/StablehloToTensorRT.cpp b/mlir-tensorrt/compiler/lib/Passes/0_Frontend/StablehloToTensorRT/StablehloToTensorRT.cpp
+index 79f79979ed04892e1f023cb59231e3134c2f0721..5e3c887dedd8c5048c29fa30ffed0c30711a9df1 100644
+--- a/mlir-tensorrt/compiler/lib/Passes/0_Frontend/StablehloToTensorRT/StablehloToTensorRT.cpp
++++ b/mlir-tensorrt/compiler/lib/Passes/0_Frontend/StablehloToTensorRT/StablehloToTensorRT.cpp
+@@ -4326,6 +4326,37 @@ void mlir::populateStablehloToTensorRtConversionPattern(
+ 
+       Value element = concatOp.getOperands()[elementValue.getLinearIndex()];
+ 
++      /* newly-added-start */
++      auto sliceOp = element.getDefiningOp<stablehlo::RealDynamicSliceOp>();
++      if(sliceOp)
++      {
++          APInt limit;
++          if(!matchPattern(sliceOp.getStartIndices(), m_One()) || !matchPattern(sliceOp.getLimitIndices(), m_ConstantInt(&limit)) || limit != 2 || !matchPattern(sliceOp.getStrides(), m_One()))
++          {
++            return {};
++          }
++
++          Value source = sliceOp.getOperand();
++          auto sourceContcatOp = source.getDefiningOp<stablehlo::ConcatenateOp>();
++          if(!sourceContcatOp || sourceContcatOp.getNumOperands() != 2)
++          {
++            return {};
++          }
++
++          for(Value val : sourceContcatOp.getOperands())
++          {
++            auto type = dyn_cast_if_present<RankedTensorType>(val.getType());
++            if(!type || type.getRank() != 1 || type.getDimSize(0) != 1)
++            {
++              return {};
++            }
++        
++          }//
++
++          element = sourceContcatOp.getOperands()[1];
++      }//if
++      /* newly-added-end */
++
+       DenseElementsAttr splat = {};
+       if (!valueTensorType.isDynamicDim(dimExtent.dim) &&
+           matchPattern(element, m_Constant(&splat)))
